@@ -102,7 +102,7 @@ function renderSetup() {
   $("customCount").value = String(setup.custom);
   $("levelNote").textContent = LEVEL_NOTES[setup.difficulty];
   const multi = setup.mode === "multi";
-  $("playNote").textContent = multi ? "Up to 8 players on the same wifi, or on one phone's hotspot." : "";
+  $("playNote").textContent = multi ? "Up to 8 players on other devices, best on the same wifi or one phone's hotspot." : "";
   $("startLabel").textContent = multi ? "Host a game" : "Start game";
   $("joinForm").classList.toggle("hidden", !multi);
   renderSeedNote();

@@ -7,12 +7,13 @@
 // What happens to each request:
 //
 //   navigation              the shell this worker owns, network if absent
-//   /api/                   not intercepted: the leaderboard and short
-//                           replay links need the network
+//   /api/                   not intercepted: the leaderboard, short replay
+//                           links and the relay credentials (/api/turn, a
+//                           POST) need the network
 //   same origin assets      cache first
 //   Google Fonts            cache first, in a cache that outlives versions
 //   other cross origin      not intercepted (analytics, ads, and PeerJS and
-//                           its broker, which STUN-p2p-spec.md says to leave
+//                           its broker, which docs/STUN-p2p-spec.md says to leave
 //                           to the network)
 //   anything but GET        not intercepted
 //
@@ -32,9 +33,10 @@
 //    worker can fill its new cache from the HTTP cache's old files.
 //
 // 4. Nothing under /api/ is ever cached. A cached leaderboard or start
-//    ticket is a wrong answer, not a stale one.
+//    ticket is a wrong answer, not a stale one, and cached TURN credentials
+//    (docs/CFTURN-p2p-spec.md) are a spending token that expires.
 
-const VERSION = "colorguessr-v3";
+const VERSION = "colorguessr-v4";
 
 const SHELL = `colorguessr-shell-${VERSION}`;
 

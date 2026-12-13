@@ -10,10 +10,10 @@ functions.
 | `404.html`, `404.css` | The shared not-found page. |
 | `sw.js` | Service worker: the offline shell, and the update bar's waiting worker. |
 | `manifest.json` | PWA manifest. |
-| `css/theme.css` | The uwuapps theme, verbatim from `uwuapps-theme.md`, time-based mode included. |
+| `css/theme.css` | The uwuapps theme, verbatim from `docs/uwuapps-theme.md`, time-based mode included. |
 | `css/style.css` | Layout and components. Fixed-meaning colours (the marks, swatch labels, QR) are tokens at the top. |
 | `js/` | ES modules, below. |
-| `api/` | The API, below. Vercel does not route `api/_lib/`. |
+| `api/` | The API and the relay credentials, below. Vercel does not route `api/_lib/`. |
 | `images/` | Manifest screenshots, at the sizes `manifest.json` gives. |
 
 ## js
@@ -32,7 +32,7 @@ the browser and the server always agree on a game.
 | `view.js`, `wheel.js` | Drawing a question: the swatches, or Expert's colour wheel and brightness slider. |
 | `game.js` | The game screen: setup, play, the result, submitting, sharing, watching a shared replay. |
 | `replay.js` | The instant replay. |
-| `net.js` | Pairing over PeerJS, STUN only, from `STUN-p2p-spec.md`. |
+| `net.js` | Pairing over PeerJS, from `docs/STUN-p2p-spec.md`, with the TURN fallback of `docs/CFTURN-p2p-spec.md`. |
 | `multiplayer.js` | Multiplayer on top of `net.js`: hosting, joining, and the messages. |
 | `qr.js` | QR encoder for the join link, from uwuPromptr, so it works offline. |
 | `api.js`, `leaderboard.js`, `settings.js` | The API client, and the leaderboard and settings windows, after MRT Station Guesser's. |
@@ -87,14 +87,41 @@ the link carries the whole game: `/?watch=<answers>&seed=H10-BXK4-M9TR`, a
 few bytes an answer, which opens offline once the site has been visited.
 Opening either plays the replay; Play this seed fills in the new-game screen.
 
-**Multiplayer.** Up to 8 players: the host and seven more, on the same wifi
-or one phone's hotspot. The host picks the level, length and seed, shares a
+**Multiplayer.** Up to 8 players: the host and seven more, on other devices,
+best on the same wifi or one phone's hotspot. The host picks the level, length and seed, shares a
 six character code, a link or a QR code, and starts when everyone is in.
 Every device is asked the same question at the same time; the question ends
 when everyone has answered or the time is up, then everyone sees the answer
 and the scores. The host is authoritative and sends the state 20 times a
 second; guests send only their picks. A guest that reloads comes back to its
 own seat. Late arrivals play from the next game.
+
+## Multiplayer pairing
+
+Per `docs/STUN-p2p-spec.md` and `docs/CFTURN-p2p-spec.md`.
+
+**Direct first, relay second.** A guest first tries for 15 seconds with STUN
+only, which works on the same wifi or a hotspot. If that cannot reach the
+host, it fetches TURN credentials from `/api/turn` and tries once more, for
+20 seconds, with Cloudflare's relay added. The screen says "Trying another
+route." meanwhile, and never shows the failure in between. After 5 seconds of
+a slow direct attempt the credentials are fetched ahead. A code that needed
+the relay is remembered for the tab (sessionStorage), so a reconnect goes
+straight to it. If the credentials cannot be had (403, 429, 503, offline),
+the guest shows the same "could not reach" message as without the relay. A
+wrong code or a broker error never touches the relay. Every guest does this
+on its own; the host is unchanged and stays STUN only. A relayed guest shows
+"via relay" once connected.
+
+The relay carries DTLS encrypted packets: Cloudflare sees both IP addresses
+and how much passes, never the game. Credentials live only in memory, never
+in storage. No TURN URL is in the site's files; `scripts/check-turn.mjs`
+fails if one appears.
+
+To test the relay on purpose, open the console on the guest and run
+`(await import("/js/multiplayer.js")).join("CODE", { forceRelay: true })`,
+then check the selected pair in `chrome://webrtc-internals` or
+`about:webrtc`: it should have a `relay` candidate.
 
 ## Leaderboard and anti-cheat
 
@@ -142,7 +169,9 @@ scores, scripted reflexes and games played at leisure.
 Everything the page loads is precached, the Jua font included, so the site
 opens and plays with no connection. The leaderboard, short replay links and
 multiplayer need the network; PeerJS loads from cdnjs only when somebody
-hosts or joins, and is never cached. Nothing under `/api/` is ever cached.
+hosts or joins, and is never cached. Nothing under `/api/` is ever cached,
+and the worker never touches a non-GET request, so `/api/turn` always goes to
+the network.
 
 A new service worker installs and waits. The update bar offers Reload or Not
 now, and nothing reloads until the reader asks. Bump `VERSION` in `sw.js` on
@@ -159,6 +188,7 @@ every change to anything in this directory.
 | `POST /api/replay/save` | `seed, packed` | `id` |
 | `GET /api/replay` | `?id=` | `seed, packed`, cached at the edge |
 | `POST /api/leaderboard/name` | `name` | `name`, cleaned, or a `400` saying why not |
+| `POST /api/turn` | `{}` | `iceServers, ttl`: Cloudflare TURN credentials for 4 hours |
 | `GET /api/leaderboard` | `?board=best` or `?board=total` | `board, entries`, cached 30 s |
 
 `mode` is `solo` or `multi`. With no `seed`, start picks one at `difficulty`
@@ -178,3 +208,7 @@ deployments, since anything in this directory would otherwise be served.
 | --- | --- |
 | `SUPABASE_URL` | The shared uwuapps project. |
 | `SUPABASE_SERVICE_KEY` | Service role key. Server side only, never sent to a browser. |
+| `CF_TURN_KEY_ID` | Cloudflare TURN key ID. Without it, multiplayer stays STUN only. |
+| `CF_TURN_API_TOKEN` | That key's API token. Server side only, never sent to a browser. |
+| `TURN_ALLOWED_ORIGINS` | Optional. Extra origins allowed to use `/api/turn`, comma separated. |
+| `TURN_DISABLED` | Optional. Any value switches the relay off, after a redeploy. |

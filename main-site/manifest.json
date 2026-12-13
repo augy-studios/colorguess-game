@@ -1,7 +1,7 @@
 {
     "name": "Color Guess Game by UwU Apps",
     "short_name": "Color Guess",
-    "description": "Read a hex code and pick its colour, from four swatches up to a full colour wheel. Solo, or with friends on the same wifi.",
+    "description": "Read a hex code and pick its colour, from four swatches up to a full colour wheel. Solo, or with friends on other devices.",
     "icons": [{
             "src": "XCG-192.png",
             "type": "image/png",
