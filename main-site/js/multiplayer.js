@@ -54,11 +54,15 @@ import { qrToSvg } from "./qr.js";
 import { copyText, escapeHtml, hydrateIcons, store } from "./ui.js";
 import { cleanChat, chatEnabled } from "./chat-core.js";
 import { makeChatRelay, makeBanList } from "./chat-relay.js";
+import { getPlayerId, validPlayerId } from "./player-id.js";
 import * as chat from "./chat.js";
 
 const HOST_CODE_KEY = "colorguessr.hostCode";
 const LAST_CODE_KEY = "colorguessr.lastCode";
 const SEAT_KEY = "colorguessr.seatKey";
+// sessionStorage: the hidden ids of players this host removed (a JSON array,
+// at most 50), so a reload that hosts the same code keeps them out.
+const BANNED_PIDS_KEY = "colorguessr.bannedPids";
 // sessionStorage: the code that last needed the relay, so a reconnect in this
 // tab goes straight to it instead of failing the direct path for 15 seconds.
 const RELAY_KEY = "colorguessr.relayCode";
@@ -209,6 +213,10 @@ async function startHosting(next, { fixedCode = null, resume = false } = {}) {
   players = new Map();
   sess = null;
   resetChatState();
+  // The same code again after a reload keeps its removed players out; a
+  // brand-new game starts with none saved.
+  if (resume) banned.restorePids(readBannedPids());
+  else session.remove(BANNED_PIDS_KEY);
   // An online match hosts under the code the server gave out, and leaves the
   // player's own host code alone.
   code = fixedCode ?? readStored(HOST_CODE_KEY) ?? generateCode();
@@ -301,7 +309,8 @@ function onHostStatus({ status, message }) {
 
 function onJoin(id, metadata) {
   const key = typeof metadata?.key === "string" && /^[A-Za-z0-9]{12}$/.test(metadata.key) ? metadata.key : id;
-  if (banned.has(id, key)) {
+  const pid = validPlayerId(metadata?.pid);
+  if (banned.has(id, key, pid)) {
     // Removed by the host earlier: told once, then refused again.
     refuse(id);
     return;
@@ -316,7 +325,7 @@ function onJoin(id, metadata) {
   }
   const name = cleanName(metadata?.name, `Player ${players.size + 2}`);
   if (!nums.has(key)) nums.set(key, nextNum++);
-  players.set(id, { id, key, num: nums.get(key), name, lastHeard: Date.now() });
+  players.set(id, { id, key, pid, num: nums.get(key), name, lastHeard: Date.now() });
   chat.system(`${name} joined`);
   // Back in its seat, if it had one.
   const seat = sess?.seats.find((s) => s.key === key);
@@ -367,6 +376,7 @@ function stopHosting() {
   resumeHost = null;
   forgetMatch();
   resetChatState();
+  session.remove(BANNED_PIDS_KEY);
   releaseWakeLock();
 }
 
@@ -710,7 +720,7 @@ async function attempt(next) {
   });
 
   try {
-    await mine.connect(code, { name: myName(), key: seatKey() }, {
+    await mine.connect(code, { name: myName(), key: seatKey(), pid: getPlayerId() }, {
       iceServers,
       timeoutMs: mode === "relay" ? RELAY_TIMEOUT_MS : undefined,
     });
@@ -967,6 +977,15 @@ function rememberMatch(detail, plan) {
   session.set(ONLINE_KEY, packResume({ role: detail.role, code: detail.code, size: detail.size, players: detail.players, settings: detail.settings, plan }));
 }
 
+function readBannedPids() {
+  try {
+    const list = JSON.parse(session.get(BANNED_PIDS_KEY) ?? "[]");
+    return Array.isArray(list) ? list.slice(0, 50) : [];
+  } catch {
+    return [];
+  }
+}
+
 function forgetMatch() {
   session.remove(ONLINE_KEY);
 }
@@ -1133,7 +1152,8 @@ function kickPlayer(n) {
   if (role !== "host") return;
   const p = [...players.values()].find((x) => x.num === n);
   if (!p) return;
-  banned.ban(p.id, p.key);
+  banned.ban(p.id, p.key, p.pid);
+  session.set(BANNED_PIDS_KEY, JSON.stringify(banned.pids()));
   chat.system(`${p.name} was removed`);
   host.send({ type: "kicked" }, p.id);
   // As when a guest leaves: seat freed, link closed, the code stays live.

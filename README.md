@@ -131,7 +131,9 @@ messages per 5 seconds per player. Each player can mute another on their own
 device, and turn chat off for the whole device in Settings (the host still
 relays for the others). The host can remove a player (a confirm first): the
 player is told, their seat is freed and they are refused by peer id and by
-their seat key until the session ends. `js/chat.js` is the panel,
+their seat key until the session ends. Kicks also use a hidden random
+per-browser id so a reload doesn't get round them; the id isn't the
+leaderboard key and never leaves the game connection. `js/chat.js` is the panel,
 `js/chat-relay.js` the host's relay logic.
 
 ## Online matches

@@ -48,6 +48,43 @@ relay.forget(1);
 check("forgetting resets the sender", relay.handle(1, "Bob", "again", 5).kind === "send");
 
 // removal
+
+// hidden player id
+const pidMod = await import("../main-site/js/player-id.js");
+const fakeStorage = (initial) => {
+  const m = new Map(initial ? [["uwugames.playerId", initial]] : []);
+  return { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)) };
+};
+globalThis.localStorage = fakeStorage();
+const pm1 = await import("../main-site/js/player-id.js?a");
+const pidFirst = pm1.getPlayerId();
+check("pid: stable across calls", pm1.getPlayerId() === pidFirst && localStorage.m.get("uwugames.playerId") === pidFirst);
+check("pid: read back by a fresh load", (await import("../main-site/js/player-id.js?b")).getPlayerId() === pidFirst);
+globalThis.localStorage = fakeStorage("junk!!");
+const pm2 = await import("../main-site/js/player-id.js?c");
+const pidSecond = pm2.getPlayerId();
+check("pid: junk replaced", pidSecond !== "junk!!" && pm2.validPlayerId(pidSecond) && localStorage.m.get("uwugames.playerId") === pidSecond);
+delete globalThis.localStorage;
+check("validPlayerId: good", pidMod.validPlayerId("abcd1234-efgh") === "abcd1234-efgh");
+check(
+  "validPlayerId: rejects bad",
+  [null, undefined, 5, {}, [], "short", "x".repeat(65), "has space 1234", "semi;colon-1234", "emoji-1234567-\u{1F600}"].every((b) => pidMod.validPlayerId(b) === null)
+);
+const hpid = "11111111-2222-3333-4444-555555555555";
+const pb = makeBanList();
+pb.ban("peerA", "KEYKEYKEYKEY", hpid);
+check("pid ban: refused under a new peer id and key", pb.has("peerZ", "OTHEROTHER12", hpid));
+check("pid ban: other and junk pids fine", !pb.has("peerZ", "OTHEROTHER12", "99999999-2222-3333-4444-555555555555") && !pb.has("peerZ", "OTHEROTHER12", "bad hpid") && !pb.has("peerZ", "OTHEROTHER12"));
+pb.ban("p", "k", "junk");
+check("pid ban: junk hpid not stored", pb.pids().length === 1);
+const pb2 = makeBanList();
+pb2.restorePids(JSON.parse(JSON.stringify(pb.pids())));
+check("pid ban: survives a host reload on the same code", pb2.has("new", "new", hpid));
+pb2.restorePids("nope");
+pb2.restorePids(Array.from({ length: 80 }, (_, i) => `abcdefgh-${i}`));
+check("pid ban: capped at 50", pb2.pids().length === 50);
+pb2.clear();
+check("pid ban: cleared with the session", !pb2.has("new", "new", hpid) && pb2.pids().length === 0);
 const bans = makeBanList();
 bans.ban("peer1", "KEYKEYKEYKEY");
 check("banned by peer id", bans.has("peer1"));
