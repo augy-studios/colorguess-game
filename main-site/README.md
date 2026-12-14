@@ -123,6 +123,20 @@ To test the relay on purpose, open the console on the guest and run
 then check the selected pair in `chrome://webrtc-internals` or
 `about:webrtc`: it should have a `relay` candidate.
 
+## Online matches
+
+`js/matchmaking.js` searches through `POST /api/match` (`api/match.js`, app
+`colorguess`, sizes 2 to 8). `multiplayer.js` then hosts under the matched
+code (the player's own host code is left alone) or joins it, retrying
+`peer-unavailable` every 2 seconds for 20 seconds while the host registers.
+The host starts when the match is full or after 30 seconds with two or more.
+Skill comes from `api/_lib/skill.js`, which calls `colorguessr_match_skill`
+(mean of the browser's best three leaderboard scores, as a percentile, null
+when unrated or when the function is not applied). The window is 0.1 and
+widens to anyone after 30 seconds. Migrations: `002_uwugames_matchmaking.sql`
+and `003_colorguessr_match_skill.sql`. Add a Vercel Firewall rule for
+`/api/match`: by IP, 120 requests per 60 seconds, Deny.
+
 ## Leaderboard and anti-cheat
 
 Two boards, as MRT Station Guesser's: each name's **best** game, and its

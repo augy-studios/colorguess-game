@@ -51,6 +51,8 @@ the next number.
 | File | What it does |
 | --- | --- |
 | `001_colorguessr_schema.sql` | The `colorguessr_` tables (games, tickets, leaderboard, replays, rate limits), the best and total leaderboard views, and the start, join, finish, submit, save replay and prune functions. |
+| `002_uwugames_matchmaking.sql` | The matchmaking queue shared by every uwugames app (`uwugames_matchmaking` and its functions). Shared and safe to run again; already applied if another app ran it. |
+| `003_colorguessr_match_skill.sql` | `colorguessr_match_skill(client_key)`, the percentile used to pair players by skill. Without it, everyone is unrated. |
 
 Every table has row level security on with no policies. Only the service role
 key, used by the Vercel functions, can read or write.
@@ -106,6 +108,7 @@ node scripts/check-precache.mjs    # everything the app loads works offline
 node scripts/check-theme.mjs       # pre-paint script matches js/theme.js
 node scripts/check-turn.mjs        # no TURN URL or credential in the site
 node scripts/test-game.mjs         # seeds, questions, scoring, links, API checks
+node scripts/test-match.mjs        # /api/match input checks
 ```
 
 **If you change `js/seed.js`, `js/color.js`, `js/quiz.js`, `js/score.js` or
@@ -113,3 +116,27 @@ node scripts/test-game.mjs         # seeds, questions, scoring, links, API check
 meaning the same thing: the API rebuilds every game with the code it has now,
 and a kept replay would play back differently. Change them only when that is
 acceptable.
+
+## Online matches
+
+"Find a match" on the multiplayer screen pairs a player with strangers who are
+searching too, then plays over the usual peer to peer pairing (STUN, then the
+Cloudflare relay). The player picks a match size from 2 to 8; only players who
+picked the same size are matched. `/api/match` keeps one queue shared by every
+uwugames app (migration 002), polled about every two seconds.
+
+- **Skill.** Each search carries a percentile from 0 to 1 worked out on the
+  server by `colorguessr_match_skill` (migration 003): the mean of this
+  browser's best three leaderboard scores, ranked among every browser's, found
+  through the ticket that each leaderboard row came from. No history is
+  unrated and counts as 0.5. The browser never sends a skill.
+- **Widening.** Matches start within 0.1 of a player's skill and widen until,
+  after 30 seconds, anyone matches.
+- **Host.** The longest waiting player hosts, under the code the server gave
+  out, and their options (difficulty, questions) apply; the others see them on
+  the "Online match" screen. The game starts when the match is full, or after
+  30 seconds with at least two players. Games are ranked as usual.
+- **Migrations.** Run `002_uwugames_matchmaking.sql` and
+  `003_colorguessr_match_skill.sql`, in order.
+- **Rate limit (manual).** Add a Vercel Firewall rule for `/api/match`, keyed
+  by IP, 120 requests per 60 seconds, action Deny.

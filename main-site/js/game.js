@@ -105,6 +105,7 @@ function renderSetup() {
   $("playNote").textContent = multi ? "Up to 8 players on other devices, best on the same wifi or one phone's hotspot." : "";
   $("startLabel").textContent = multi ? "Host a game" : "Start game";
   $("joinForm").classList.toggle("hidden", !multi);
+  $("matchBox").classList.toggle("hidden", !multi);
   renderSeedNote();
 }
 
@@ -133,16 +134,28 @@ function shake(el) {
   el.focus();
 }
 
-async function onStart() {
+// The options this player would host with, or null after shaking the field
+// that is wrong.
+function currentPlan() {
   const read = readSeedInput();
-  if (read.error) return shake($("seedInput"));
-  if (setup.count === "custom" && !validCount(setup.custom)) return shake($("customCount"));
-
-  const plan = {
+  if (read.error) return void shake($("seedInput"));
+  if (setup.count === "custom" && !validCount(setup.custom)) return void shake($("customCount"));
+  return {
     seed: read.seed,
     difficulty: read.seed?.difficulty ?? setup.difficulty,
     count: read.seed?.count ?? chosenCount(),
   };
+}
+
+function onFindMatch() {
+  const plan = currentPlan();
+  if (!plan) return;
+  net?.find(plan, Number($("matchSize").value));
+}
+
+async function onStart() {
+  const plan = currentPlan();
+  if (!plan) return;
   if (setup.mode === "multi") {
     net?.host(plan);
     return;
@@ -824,6 +837,20 @@ export function initGame({ replayLink: shared } = {}) {
     if (e.key === "Enter") onStart();
   });
   $("startBtn").addEventListener("click", onStart);
+  $("matchBtn").addEventListener("click", onFindMatch);
+  try {
+    const size = localStorage.getItem("colorguessr.matchSize");
+    if (/^[2-8]$/.test(size ?? "")) $("matchSize").value = size;
+  } catch {
+    // Default size.
+  }
+  $("matchSize").addEventListener("change", () => {
+    try {
+      localStorage.setItem("colorguessr.matchSize", $("matchSize").value);
+    } catch {
+      // Not remembered.
+    }
+  });
 
   $("nextBtn").addEventListener("click", next);
   $("quitBtn").addEventListener("click", onQuit);
