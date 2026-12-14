@@ -110,6 +110,7 @@ node scripts/check-turn.mjs        # no TURN URL or credential in the site
 node scripts/test-game.mjs         # seeds, questions, scoring, links, API checks
 node scripts/test-match.mjs        # /api/match input checks
 node scripts/test-chat.mjs         # chat filter, rate limit, relay, removal list
+node scripts/test-resume.mjs       # reopening an online match after a reload
 ```
 
 **If you change `js/seed.js`, `js/color.js`, `js/quiz.js`, `js/score.js` or
@@ -156,3 +157,8 @@ uwugames app (migration 002), polled about every two seconds.
   `003_colorguessr_match_skill.sql`, in order.
 - **Rate limit (manual).** Add a Vercel Firewall rule for `/api/match`, keyed
   by IP, 120 requests per 60 seconds, action Deny.
+
+**Reload.** The match (role, code, size, host settings) is kept in `sessionStorage`
+(`colorguessr.onlineMatch`) for 15 minutes or until the player leaves. After a reload
+the host reopens the same code as an ordinary party (started by hand, personal host
+code untouched) and guests rejoin it with the same 2 second retry. No new search.

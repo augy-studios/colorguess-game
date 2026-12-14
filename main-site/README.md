@@ -152,6 +152,11 @@ widens to anyone after 30 seconds. Migrations: `002_uwugames_matchmaking.sql`
 and `003_colorguessr_match_skill.sql`. Add a Vercel Firewall rule for
 `/api/match`: by IP, 120 requests per 60 seconds, Deny.
 
+**Reload.** The match (role, code, size, host settings) is kept in `sessionStorage`
+(`colorguessr.onlineMatch`) for 15 minutes or until the player leaves. After a reload
+the host reopens the same code as an ordinary party (started by hand, personal host
+code untouched) and guests rejoin it with the same 2 second retry. No new search.
+
 ## Leaderboard and anti-cheat
 
 Two boards, as MRT Station Guesser's: each name's **best** game, and its

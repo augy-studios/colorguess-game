@@ -158,3 +158,34 @@ export function formatWait(ms) {
   const s = Math.floor(ms / 1000);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
+
+/* ---- reopening an online match after a reload ---- */
+
+// sessionStorage, so it belongs to one tab: role, code, size, the players and
+// the host's settings, with a time. Kept from the moment a match forms until
+// the player leaves it, and ignored once it is this old.
+export const ONLINE_KEY = "colorguessr.onlineMatch";
+export const RESUME_MAX_MS = 15 * 60 * 1000;
+
+export function packResume({ role, code, size, players, settings, plan }, now = Date.now()) {
+  return JSON.stringify({ role, code, size, players, settings, plan: plan ? { difficulty: plan.difficulty, count: plan.count } : null, at: now });
+}
+
+// The remembered match, or null when there is none, it is too old, or it is
+// not something this build wrote.
+export function parseResume(raw, now = Date.now()) {
+  let r;
+  try {
+    r = JSON.parse(raw ?? "null");
+  } catch {
+    return null;
+  }
+  if (!r || typeof r !== "object") return null;
+  if (r.role !== "host" && r.role !== "guest") return null;
+  if (typeof r.code !== "string" || !/^[A-Z0-9]{4,12}$/.test(r.code)) return null;
+  if (!Number.isInteger(r.at) || now - r.at > RESUME_MAX_MS || r.at - now > 60000) return null;
+  const size = Math.max(2, Math.min(8, Math.floor(Number(r.size)) || 2));
+  const plan = r.plan && typeof r.plan === "object" && typeof r.plan.difficulty === "string" && Number.isInteger(r.plan.count) ? { difficulty: r.plan.difficulty, count: r.plan.count } : null;
+  if (r.role === "host" && !plan) return null;
+  return { role: r.role, code: r.code, size, plan, players: Array.isArray(r.players) ? r.players : [], settings: r.settings && typeof r.settings === "object" ? r.settings : {}, at: r.at };
+}

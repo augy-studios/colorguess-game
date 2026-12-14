@@ -48,7 +48,7 @@ import { parseSeed, MAX_QUESTIONS } from "./seed.js";
 import { LEVELS, validAnswer, validAnswers } from "./quiz.js";
 import { tally } from "./score.js";
 import { api, clientKey } from "./api.js";
-import { MatchSearch, formatWait } from "./matchmaking.js";
+import { MatchSearch, formatWait, ONLINE_KEY, packResume, parseResume } from "./matchmaking.js";
 import { getSettings } from "./settings.js";
 import { qrToSvg } from "./qr.js";
 import { copyText, escapeHtml, hydrateIcons, store } from "./ui.js";
@@ -122,6 +122,12 @@ let search = null;
 let searchStatus = null; // { at, waitedMs, searching }
 let autoTimer = null;
 let joinRetryTimer = null;
+// host, after a reload: the note under the code, and the retry for a code the
+// broker has not let go of yet.
+let resumeNote = "";
+let resumeHost = null; // { code, since }
+const HOST_RETRY_MS = 2000;
+const HOST_RETRY_FOR_MS = 20000;
 // Chat. host: the relay with its rate limit, the players removed, and the
 // number each browser key was given (0 is the host). guest: its own number
 // and who the last snapshot listed.
@@ -171,6 +177,7 @@ const adapter = {
   leave() {
     cancelSearch();
     online = null;
+    forgetMatch();
     chat.reset();
     if (role === "host") stopHosting();
     else if (role === "guest") leaveGuest();
@@ -195,7 +202,7 @@ function joinLink(c) {
   return `${location.origin}/?join=${c}`;
 }
 
-async function startHosting(next, { fixedCode = null } = {}) {
+async function startHosting(next, { fixedCode = null, resume = false } = {}) {
   closeAll();
   role = "host";
   plan = { ...next };
@@ -206,6 +213,15 @@ async function startHosting(next, { fixedCode = null } = {}) {
   // player's own host code alone.
   code = fixedCode ?? readStored(HOST_CODE_KEY) ?? generateCode();
   if (!fixedCode) store.set(HOST_CODE_KEY, code);
+  // A reopened match: the same code under an ordinary party's lobby, with the
+  // start left to the host's own button.
+  if (resume) {
+    resumeNote = `Reopened your online match: players can rejoin with code ${code}.`;
+    resumeHost ??= { code, since: Date.now() };
+  } else {
+    resumeNote = "";
+    resumeHost = null;
+  }
 
   game.showPanel("net");
   $("netTitle").textContent = "Host a game";
@@ -213,7 +229,7 @@ async function startHosting(next, { fixedCode = null } = {}) {
   $("hostCode").textContent = code;
   $("hostQr").innerHTML = qrToSvg(joinLink(code));
   $("copyLinkLabel").textContent = "Copy link";
-  $("newCodeBtn").classList.remove("hidden");
+  $("newCodeBtn").classList.toggle("hidden", resume);
   $("netStartBtn").classList.remove("hidden");
   $("netRetryBtn").classList.add("hidden");
   renderOnline();
@@ -230,6 +246,18 @@ async function startHosting(next, { fixedCode = null } = {}) {
     if (host !== mine) return;
     if (detail.taken && online) {
       onlineFailed("That match could not be set up.");
+      return;
+    }
+    if (detail.taken && resumeHost) {
+      // Our own old registration may still be on the broker: ask again.
+      if (Date.now() - resumeHost.since < HOST_RETRY_FOR_MS) {
+        setNetStatus("Reopening your match.");
+        clearTimeout(joinRetryTimer);
+        joinRetryTimer = setTimeout(() => host === mine && startHosting(plan, { fixedCode: resumeHost.code, resume: true }), HOST_RETRY_MS);
+      } else {
+        stopHosting();
+        setNetStatus("Could not reopen your match. The code is in use.", true);
+      }
       return;
     }
     if (detail.taken && !retriedTaken) {
@@ -329,11 +357,15 @@ function restartWithFreshCode() {
 
 function stopHosting() {
   clearTimeout(autoTimer);
+  clearTimeout(joinRetryTimer);
   host?.close();
   host = null;
   role = null;
   sess = null;
   players = new Map();
+  resumeNote = "";
+  resumeHost = null;
+  forgetMatch();
   resetChatState();
   releaseWakeLock();
 }
@@ -886,6 +918,7 @@ function leaveGuest() {
   role = null;
   roster = [];
   myNum = null;
+  forgetMatch();
   chat.reset();
   store.remove(LAST_CODE_KEY);
   session.remove(RELAY_KEY);
@@ -911,7 +944,8 @@ function describeSettings(settings) {
 function renderOnline() {
   const line = $("netMatch");
   if (!online?.detail) {
-    line.classList.add("hidden");
+    line.textContent = resumeNote;
+    line.classList.toggle("hidden", !resumeNote);
     return;
   }
   $("netTitle").textContent = "Online match";
@@ -923,14 +957,42 @@ function renderOnline() {
 }
 
 function showRetry() {
-  const searchAgain = Boolean(online && !online.connected && !online.started);
+  const searchAgain = Boolean(online && !online.connected && !online.started && !online.resumed);
   $("netRetryLabel").textContent = searchAgain ? "Search again" : "Try again";
   $("netRetryBtn").classList.remove("hidden");
+}
+
+// Kept for this tab, so a reload can reopen the match as a party.
+function rememberMatch(detail, plan) {
+  session.set(ONLINE_KEY, packResume({ role: detail.role, code: detail.code, size: detail.size, players: detail.players, settings: detail.settings, plan }));
+}
+
+function forgetMatch() {
+  session.remove(ONLINE_KEY);
+}
+
+// After a reload: host again under the same code, or rejoin it. Never a new
+// search. Nothing here when the player came through a join link.
+function resumeMatch(joinCode) {
+  const r = parseResume(session.get(ONLINE_KEY));
+  if (!r || joinCode || (r.role === "host" && !LEVELS[r.plan.difficulty])) {
+    forgetMatch();
+    return false;
+  }
+  if (r.role === "host") {
+    startHosting({ seed: null, difficulty: r.plan.difficulty, count: r.plan.count }, { fixedCode: r.code, resume: true });
+    return true;
+  }
+  online = { plan: null, size: r.size, detail: null, started: false, connected: false, joinStart: Date.now(), resumed: true };
+  join(r.code, { fromSearch: true });
+  return true;
 }
 
 function onlineFailed(message) {
   clearTimeout(joinRetryTimer);
   clearTimeout(autoTimer);
+  // A reopened match has no search to go back to: an ordinary retry.
+  if (online?.resumed) online = null;
   if (role === "host") stopHosting();
   else if (role === "guest") leaveGuest();
   setNetStatus(message, true);
@@ -1009,6 +1071,7 @@ function onMatched(detail) {
   online.detail = detail;
   online.size = detail.size;
   online.joinStart = Date.now();
+  rememberMatch(detail, online.plan);
   if (detail.role === "host") startHosting(online.plan, { fixedCode: detail.code });
   else join(detail.code, { fromSearch: true });
 }
@@ -1221,7 +1284,7 @@ export function initMultiplayer({ joinCode } = {}) {
   });
   $("netStartBtn").addEventListener("click", startGame);
   $("netRetryBtn").addEventListener("click", () => {
-    if (online && !online.connected && !online.started) findMatch(online.plan, online.size);
+    if (online && !online.connected && !online.started && !online.resumed) findMatch(online.plan, online.size);
     else if (code) join(code);
   });
   $("netCancelBtn").addEventListener("click", () => {
@@ -1253,4 +1316,5 @@ export function initMultiplayer({ joinCode } = {}) {
     if (joinCode) game.setMode("multi");
   }
   hydrateIcons($("net"));
+  resumeMatch(joinCode);
 }
