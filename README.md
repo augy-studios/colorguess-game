@@ -109,6 +109,7 @@ node scripts/check-theme.mjs       # pre-paint script matches js/theme.js
 node scripts/check-turn.mjs        # no TURN URL or credential in the site
 node scripts/test-game.mjs         # seeds, questions, scoring, links, API checks
 node scripts/test-match.mjs        # /api/match input checks
+node scripts/test-chat.mjs         # chat filter, rate limit, relay, removal list
 ```
 
 **If you change `js/seed.js`, `js/color.js`, `js/quiz.js`, `js/score.js` or
@@ -116,6 +117,21 @@ node scripts/test-match.mjs        # /api/match input checks
 meaning the same thing: the API rebuilds every game with the code it has now,
 and a kept replay would play back differently. Change them only when that is
 acceptable.
+
+## Live chat
+
+Every network game (hosted parties and online matches, in the lobby and while
+playing) has a chat button. It is peer to peer only: lines travel over the
+game's own connection, relayed by the host, and are never sent to or stored on
+a server. They are gone when the game ends. Text is up to 140 characters,
+cleaned by the host with the GFTV word filter (`js/chat-core.js`, the same file
+in every uwugames app), with one-tap quick reactions. The host allows 3
+messages per 5 seconds per player. Each player can mute another on their own
+device, and turn chat off for the whole device in Settings (the host still
+relays for the others). The host can remove a player (a confirm first): the
+player is told, their seat is freed and they are refused by peer id and by
+their seat key until the session ends. `js/chat.js` is the panel,
+`js/chat-relay.js` the host's relay logic.
 
 ## Online matches
 

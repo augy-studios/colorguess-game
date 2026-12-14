@@ -13,6 +13,13 @@
 //   { type: "answer", q, pick, t }   guest to host, a pick for question q
 //   { type: "ping" }                 guest to host, the guest's heartbeat
 //   { type: "old", v }               host to guest, a different protocol
+//   { type: "chat", text }           guest to host, a chat line (raw)
+//   { type: "chat", from, name, text } host to every guest, the cleaned line
+//   { type: "chatSlow" }             host to one guest, over the rate limit
+//   { type: "kicked" }               host to one guest, removed from the game
+//
+// Chat is peer to peer only and never stored. The host cleans, rate limits
+// and relays it; names come from its own player list.
 //
 // Seats are kept by a random key each browser holds, sent when it connects,
 // so a guest whose page reloads comes back to its own seat and answers.
@@ -45,6 +52,9 @@ import { MatchSearch, formatWait } from "./matchmaking.js";
 import { getSettings } from "./settings.js";
 import { qrToSvg } from "./qr.js";
 import { copyText, escapeHtml, hydrateIcons, store } from "./ui.js";
+import { cleanChat, chatEnabled } from "./chat-core.js";
+import { makeChatRelay, makeBanList } from "./chat-relay.js";
+import * as chat from "./chat.js";
 
 const HOST_CODE_KEY = "colorguessr.hostCode";
 const LAST_CODE_KEY = "colorguessr.lastCode";
@@ -112,6 +122,15 @@ let search = null;
 let searchStatus = null; // { at, waitedMs, searching }
 let autoTimer = null;
 let joinRetryTimer = null;
+// Chat. host: the relay with its rate limit, the players removed, and the
+// number each browser key was given (0 is the host). guest: its own number
+// and who the last snapshot listed.
+let relay = makeChatRelay();
+let banned = makeBanList();
+let nums = new Map();
+let nextNum = 1;
+let myNum = null;
+let roster = [];
 
 /* ---- names and keys ---- */
 
@@ -152,11 +171,16 @@ const adapter = {
   leave() {
     cancelSearch();
     online = null;
+    chat.reset();
     if (role === "host") stopHosting();
     else if (role === "guest") leaveGuest();
   },
   nextGame() {
     if (role === "host") startGame();
+  },
+  canKick: () => role === "host",
+  kickAsk(n) {
+    confirmKick(n);
   },
 };
 
@@ -177,6 +201,7 @@ async function startHosting(next, { fixedCode = null } = {}) {
   plan = { ...next };
   players = new Map();
   sess = null;
+  resetChatState();
   // An online match hosts under the code the server gave out, and leaves the
   // player's own host code alone.
   code = fixedCode ?? readStored(HOST_CODE_KEY) ?? generateCode();
@@ -248,6 +273,11 @@ function onHostStatus({ status, message }) {
 
 function onJoin(id, metadata) {
   const key = typeof metadata?.key === "string" && /^[A-Za-z0-9]{12}$/.test(metadata.key) ? metadata.key : id;
+  if (banned.has(id, key)) {
+    // Removed by the host earlier: told once, then refused again.
+    refuse(id);
+    return;
+  }
   // The same browser twice: the newer link takes over.
   for (const [otherId, p] of players) {
     if (p.key === key && otherId !== id) {
@@ -257,7 +287,9 @@ function onJoin(id, metadata) {
     }
   }
   const name = cleanName(metadata?.name, `Player ${players.size + 2}`);
-  players.set(id, { id, key, name, lastHeard: Date.now() });
+  if (!nums.has(key)) nums.set(key, nextNum++);
+  players.set(id, { id, key, num: nums.get(key), name, lastHeard: Date.now() });
+  chat.system(`${name} joined`);
   // Back in its seat, if it had one.
   const seat = sess?.seats.find((s) => s.key === key);
   if (seat) {
@@ -274,6 +306,11 @@ function onJoin(id, metadata) {
 }
 
 function onLeave(id) {
+  const gone = players.get(id);
+  if (gone) {
+    relay.forget(gone.num);
+    chat.system(`${gone.name} left`);
+  }
   players.delete(id);
   const seat = sess?.seats.find((s) => s.id === id);
   if (seat) {
@@ -297,6 +334,7 @@ function stopHosting() {
   role = null;
   sess = null;
   players = new Map();
+  resetChatState();
   releaseWakeLock();
 }
 
@@ -304,7 +342,7 @@ function renderLobby() {
   const list = $("players");
   let entries =
     role === "host"
-      ? [{ name: myName(), me: true, host: true }, ...[...players.values()].map((p) => ({ name: p.name }))]
+      ? [{ name: myName(), me: true, host: true }, ...[...players.values()].map((p) => ({ name: p.name, n: p.num, kick: true }))]
       : lobbyFromHost ?? [];
   // An online match shows who it found until the lobby itself has others.
   if (online?.detail && entries.length < 2) {
@@ -315,7 +353,7 @@ function renderLobby() {
       (p) =>
         `<li><span data-icon="user"></span><span class="pl-name">${escapeHtml(p.name)}</span>${p.host ? `<span class="pl-tag">host</span>` : ""}${
           p.me ? `<span class="pl-tag">you</span>` : ""
-        }</li>`
+        }${p.kick ? `<button class="pl-kick" type="button" data-kick="${p.n}" aria-label="Remove ${escapeHtml(p.name)}">Remove</button>` : ""}</li>`
     )
     .join("");
   hydrateIcons(list);
@@ -353,8 +391,8 @@ async function startGame() {
       seed,
       gameId: ticket?.gameId ?? null,
       seats: [
-        { seat: 0, id: null, key: null, name: myName(), answers: [], connected: true },
-        ...guests.map((p, i) => ({ seat: i + 1, id: p.id, key: p.key, name: p.name, answers: [], connected: true })),
+        { seat: 0, id: null, key: null, num: 0, name: myName(), answers: [], connected: true },
+        ...guests.map((p, i) => ({ seat: i + 1, id: p.id, key: p.key, num: p.num, name: p.name, answers: [], connected: true })),
       ],
       phase: "countdown",
       q: -1,
@@ -428,6 +466,7 @@ function pushStandings() {
     const t = tally(sess.seed, s.answers);
     return {
       seat: s.seat,
+      n: s.num,
       name: s.name,
       score: over ? t.total : t.subtotal,
       answered: sess.phase === "ask" && s.answers.length > sess.q,
@@ -449,8 +488,8 @@ function snapshotFor(id) {
       gameId: null,
       seat: null,
       players: [
-        { name: myName(), score: 0, host: true },
-        ...[...players.values()].map((p) => ({ name: p.name, score: 0, me: p.id === id })),
+        { name: myName(), score: 0, host: true, n: 0 },
+        ...[...players.values()].map((p) => ({ name: p.name, score: 0, me: p.id === id, n: p.num })),
       ],
       mine: [],
     };
@@ -467,7 +506,7 @@ function snapshotFor(id) {
     seed: sess.seed.text,
     gameId: sess.gameId,
     seat: mine ? mine.seat : null,
-    players: sess.board.map((p) => ({ name: p.name, score: p.score, answered: p.answered, connected: p.connected, me: mine?.seat === p.seat })),
+    players: sess.board.map((p) => ({ n: p.n, name: p.name, score: p.score, answered: p.answered, connected: p.connected, me: mine?.seat === p.seat })),
     mine: mine ? mine.answers : [],
   };
 }
@@ -478,6 +517,7 @@ function broadcast() {
 }
 
 function onHostMessage(message, from) {
+  if (banned.has(from)) return;
   const p = players.get(from);
   if (p) p.lastHeard = Date.now();
 
@@ -494,6 +534,10 @@ function onHostMessage(message, from) {
       if (Number.isInteger(message.q) && Number.isInteger(message.t)) recordAnswer(seat, message.q, message.pick, message.t);
       return;
     }
+    case "chat":
+      // Only players the host knows, with their name from the host's list.
+      if (p) hostChat(p.num, p.name, message.text, from);
+      return;
     case "bye": {
       // Leaving on purpose: the seat is freed, and the code stays live for
       // everyone else.
@@ -736,6 +780,7 @@ function cleanPlayers(list) {
     connected: p.connected !== false,
     me: p.me === true,
     host: p.host === true,
+    n: Number.isInteger(p.n) && p.n >= 0 && p.n < 100 ? p.n : null,
   }));
 }
 
@@ -768,6 +813,17 @@ function onGuestMessage(message) {
     case "old":
       setNetStatus("The host's device is on a different version. Reload both and try again.", true);
       return;
+    case "chat":
+      if (Number.isInteger(message.from) && typeof message.name === "string" && typeof message.text === "string") {
+        chat.receive({ n: message.from, name: cleanName(message.name, "Player"), text: message.text, me: message.from === myNum });
+      }
+      return;
+    case "chatSlow":
+      chat.slowDown();
+      return;
+    case "kicked":
+      onKicked();
+      return;
     default:
       return;
   }
@@ -775,6 +831,9 @@ function onGuestMessage(message) {
 
 function applySnapshot(s) {
   const list = cleanPlayers(s.players);
+  roster = list.filter((p) => p.n !== null).map((p) => ({ n: p.n, name: p.name, me: p.me }));
+  myNum = list.find((p) => p.me)?.n ?? myNum;
+  chat.refreshPeople();
   if (s.phase === "lobby" || s.seat === null) {
     lobbyFromHost = list;
     if (!game.multi.inGame()) {
@@ -825,6 +884,9 @@ function leaveGuest() {
   guest?.leave();
   guest = null;
   role = null;
+  roster = [];
+  myNum = null;
+  chat.reset();
   store.remove(LAST_CODE_KEY);
   session.remove(RELAY_KEY);
   releaseWakeLock();
@@ -959,6 +1021,95 @@ function autoStartOnline() {
   else onlineFailed("Nobody joined the match.");
 }
 
+/* ---- chat and removing players ---- */
+
+function resetChatState() {
+  relay = makeChatRelay();
+  banned = makeBanList();
+  nums = new Map();
+  nextNum = 1;
+  chat.reset();
+}
+
+// The host's own lines and every guest's go through the same path.
+function hostChat(num, name, raw, from = null) {
+  const result = relay.handle(num, name, raw);
+  if (result.kind === "slow") {
+    if (from) host?.send({ type: "chatSlow" }, from);
+    else chat.slowDown();
+    return;
+  }
+  if (result.kind !== "send") return;
+  // Relayed for everyone, even when this screen has chat off.
+  host?.send(result.message);
+  if (chatEnabled()) chat.receive({ n: num, name, text: result.message.text, me: num === 0 });
+}
+
+function sendChat(text) {
+  if (!chatEnabled()) return;
+  if (role === "host") hostChat(0, myName(), text);
+  else if (role === "guest") {
+    const clean = cleanChat(text);
+    if (clean !== null) guest?.send({ type: "chat", text: clean });
+  }
+}
+
+function chatRoster() {
+  if (role === "host") return [{ n: 0, name: myName(), me: true }, ...[...players.values()].map((p) => ({ n: p.num, name: p.name, me: false }))];
+  return roster;
+}
+
+// The guest is told once, and its link closed a moment later so that the
+// message gets there first.
+function refuse(id) {
+  host?.send({ type: "kicked" }, id);
+  setTimeout(() => host?.dropPeer(id), 300);
+}
+
+function kickPlayer(n) {
+  if (role !== "host") return;
+  const p = [...players.values()].find((x) => x.num === n);
+  if (!p) return;
+  banned.ban(p.id, p.key);
+  chat.system(`${p.name} was removed`);
+  host.send({ type: "kicked" }, p.id);
+  // As when a guest leaves: seat freed, link closed, the code stays live.
+  const link = host.links.get(p.id);
+  setTimeout(() => {
+    if (host && link && host.links.get(p.id) === link) host.drop(link);
+  }, 300);
+  onLeave(p.id);
+}
+
+function onKicked() {
+  if (role !== "guest") return;
+  clearTimeout(joinRetryTimer);
+  online = null;
+  leaveGuest();
+  game.endGame();
+  game.showPanel("net");
+  $("netTitle").textContent = "Removed";
+  $("hostView").classList.add("hidden");
+  $("newCodeBtn").classList.add("hidden");
+  $("netStartBtn").classList.add("hidden");
+  $("netRetryBtn").classList.add("hidden");
+  $("netMatch").classList.add("hidden");
+  lobbyFromHost = null;
+  renderLobby();
+  setNetStatus("The host removed you from the game.", true);
+}
+
+// The chat button shows while there is somebody to talk to.
+function syncChat() {
+  chat.setActive((role === "host" && Boolean(host?.links.size)) || (role === "guest" && guest?.status === "connected"));
+}
+
+function confirmKick(n, name) {
+  const p = [...players.values()].find((x) => x.num === n);
+  if (!p) return;
+  if (confirm(`Remove ${name ?? p.name}?`)) kickPlayer(n);
+}
+
 /* ---- both ---- */
 
 function closeAll() {
@@ -1046,6 +1197,11 @@ function releaseWakeLock() {
 
 export function initMultiplayer({ joinCode } = {}) {
   game.setNet(adapter);
+  chat.initChat({ send: sendChat, roster: chatRoster, canKick: () => role === "host", kick: confirmKick });
+  $("players").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-kick]");
+    if (b) confirmKick(Number(b.dataset.kick));
+  });
 
   $("joinForm").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1078,6 +1234,7 @@ export function initMultiplayer({ joinCode } = {}) {
   setInterval(() => {
     tickSearch();
     hostTick();
+    syncChat();
     if (role === "guest") renderBar();
   }, TICK_MS);
   setInterval(() => role === "guest" && guest?.send({ type: "ping" }), PING_MS);

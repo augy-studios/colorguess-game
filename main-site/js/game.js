@@ -493,7 +493,11 @@ function renderStandings(el, list, { final = false } = {}) {
       (p, i) =>
         `<li class="${p.me ? "me" : ""}${p.connected === false ? " gone" : ""}"><span class="st-place">${final ? i + 1 : ""}</span><span class="st-name">${escapeHtml(
           p.name
-        )}${p.me ? " (you)" : ""}</span>${
+        )}${p.me ? " (you)" : ""}${
+          !p.me && p.connected !== false && p.n > 0 && net?.canKick?.()
+            ? `<button class="st-kick" type="button" data-kick="${p.n}" aria-label="Remove ${escapeHtml(p.name)}">Remove</button>`
+            : ""
+        }</span>${
           !final && p.answered ? `<span class="st-done" data-icon="check" aria-label="answered"></span>` : `<span class="st-done"></span>`
         }<span class="st-score">${p.score}</span></li>`
     )
@@ -890,6 +894,13 @@ export function initGame({ replayLink: shared } = {}) {
       onPick(n - 1);
     }
   });
+
+  for (const id of ["standings", "resultStandings"]) {
+    $(id).addEventListener("click", (e) => {
+      const b = e.target.closest("[data-kick]");
+      if (b) net?.kickAsk?.(Number(b.dataset.kick));
+    });
+  }
 
   renderSetup();
   showPanel("setup");

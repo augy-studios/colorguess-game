@@ -123,6 +123,21 @@ To test the relay on purpose, open the console on the guest and run
 then check the selected pair in `chrome://webrtc-internals` or
 `about:webrtc`: it should have a `relay` candidate.
 
+## Live chat
+
+Every network game (hosted parties and online matches, in the lobby and while
+playing) has a chat button. It is peer to peer only: lines travel over the
+game's own connection, relayed by the host, and are never sent to or stored on
+a server. They are gone when the game ends. Text is up to 140 characters,
+cleaned by the host with the GFTV word filter (`js/chat-core.js`, the same file
+in every uwugames app), with one-tap quick reactions. The host allows 3
+messages per 5 seconds per player. Each player can mute another on their own
+device, and turn chat off for the whole device in Settings (the host still
+relays for the others). The host can remove a player (a confirm first): the
+player is told, their seat is freed and they are refused by peer id and by
+their seat key until the session ends. `js/chat.js` is the panel,
+`js/chat-relay.js` the host's relay logic.
+
 ## Online matches
 
 `js/matchmaking.js` searches through `POST /api/match` (`api/match.js`, app
