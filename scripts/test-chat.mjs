@@ -93,6 +93,85 @@ check("others are not banned", !bans.has("peer3", "OTHEROTHER12"));
 bans.clear();
 check("cleared with the session", !bans.has("peer1", "KEYKEYKEYKEY"));
 
+// The hidden id rides the hello, not the connect metadata; the Host seats
+// nobody before the hello passes the ban check. Fake PeerJS, fake clock.
+{
+  const { readFileSync } = await import("node:fs");
+  const mp = readFileSync(new URL("../main-site/js/multiplayer.js", import.meta.url), "utf8");
+  const netSrc = readFileSync(new URL("../main-site/js/net.js", import.meta.url), "utf8");
+  check("meta: no pid in connect metadata", !/metadata\??\.pid/.test(mp + netSrc) && !/key: seatKey\(\), pid/.test(mp));
+  check("meta: guest sends pid in its hello", /hello: \{ pid: getPlayerId\(\) \}/.test(mp) && /\.\.\.this\.helloExtra, type: "hello"/.test(netSrc));
+
+  class FakeLink {
+    constructor(peer, metadata) { this.peer = peer; this.metadata = metadata; this.h = {}; this.sent = []; this.closed = false; }
+    on(e, f) { this.h[e] = f; }
+    send(m) { this.sent.push(m); }
+    close() { if (!this.closed) { this.closed = true; this.h.close?.(); } }
+  }
+  class FakePeer {
+    constructor() { FakePeer.last = this; this.h = {}; }
+    on(e, f) { this.h[e] = f; }
+    once(e, f) { this.h[e] = f; }
+    destroy() {}
+  }
+  globalThis.window = { Peer: FakePeer };
+  const clock = { t: 0, q: [] };
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (f, ms) => { const e = { f, at: clock.t + ms }; clock.q.push(e); return e; };
+  globalThis.clearTimeout = (e) => { clock.q = clock.q.filter((x) => x !== e); };
+  const advance = (ms) => {
+    clock.t += ms;
+    for (const e of clock.q.filter((x) => x.at <= clock.t)) { clock.q = clock.q.filter((x) => x !== e); e.f(); }
+  };
+  const net = await import("../main-site/js/net.js");
+  const pidB = "11111111-2222-3333-4444-555555555555";
+  const hello = (extra) => ({ type: "hello", v: net.PROTOCOL_VERSION, ...extra });
+  const dial = (h, peer, key) => {
+    const l = new FakeLink(peer, { key, name: "x" });
+    FakePeer.last.h.connection(l);
+    l.h.open();
+    return l;
+  };
+
+  const h = new net.Host({ maxGuests: 3 });
+  await h.start("ABCDEF");
+  const list = makeBanList();
+  list.ban("old-peer", "OLDKEYOLDKEY", pidB);
+  h.refuse = (id, md, pid) => list.has(id, md?.key, pid);
+  const joins = [], msgs = [];
+  h.addEventListener("join", (e) => joins.push(e.detail));
+  h.addEventListener("message", (e) => msgs.push(e.detail));
+
+  const good = dial(h, "good", "GOODKEYGOOD1");
+  check("open link alone is not seated", h.links.size === 0 && joins.length === 0);
+  good.h.data({ type: "answer", q: 0, t: 1 });
+  check("pre-hello traffic ignored", msgs.length === 0);
+  good.h.data(hello({ pid: "99999999-2222-3333-4444-555555555555" }));
+  check("good hello seats it", h.links.get("good") === good && joins.length === 1 && joins[0].pid === "99999999-2222-3333-4444-555555555555" && msgs.length === 1);
+  check("pid not in metadata", !("pid" in joins[0].metadata));
+
+  const bad = dial(h, "new-peer", "NEWKEYNEWKEY");
+  bad.h.data(hello({ pid: pidB }));
+  check("banned pid in hello refused with kicked", bad.sent[0]?.type === "kicked" && bad.closed && !h.links.has("new-peer") && joins.length === 1);
+
+  const old = dial(h, "oldv", "OLDVKEYOLDV1");
+  old.h.data({ type: "hello", v: 1 });
+  check("old version told, not seated", old.sent[0]?.type === "old" && !h.links.has("oldv"));
+
+  const silent = dial(h, "silent", "SILENTKEYSIL");
+  advance(net.HELLO_WAIT_MS - 1);
+  check("pending link survives to 10 s", !silent.closed);
+  advance(1);
+  check("link with no hello dropped at 10 s", silent.closed && !h.links.has("silent"));
+
+  const stopper = dial(h, "stopper", "STOPKEYSTOP1");
+  h.close();
+  check("pending links cleared on close", stopper.closed && h.pending.size === 0 && clock.q.length === 0);
+  globalThis.setTimeout = realSet;
+  globalThis.clearTimeout = realClear;
+  delete globalThis.window;
+}
+
 if (failures) {
   console.error(`${failures} chat check(s) failed`);
   process.exit(1);

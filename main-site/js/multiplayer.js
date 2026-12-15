@@ -54,7 +54,7 @@ import { qrToSvg } from "./qr.js";
 import { copyText, escapeHtml, hydrateIcons, store } from "./ui.js";
 import { cleanChat, chatEnabled } from "./chat-core.js";
 import { makeChatRelay, makeBanList } from "./chat-relay.js";
-import { getPlayerId, validPlayerId } from "./player-id.js";
+import { getPlayerId } from "./player-id.js";
 import * as chat from "./chat.js";
 
 const HOST_CODE_KEY = "colorguessr.hostCode";
@@ -277,8 +277,10 @@ async function startHosting(next, { fixedCode = null, resume = false } = {}) {
     if (detail.status === "waiting") retriedTaken = false;
     onHostStatus(detail);
   });
+  // Asked when a link says hello, before it is seated or displaces anyone.
+  mine.refuse = (id, metadata, pid) => banned.has(id, keyOf(metadata, id), pid);
   mine.addEventListener("join", ({ detail }) => {
-    if (host === mine) onJoin(detail.id, detail.metadata);
+    if (host === mine) onJoin(detail.id, detail.metadata, detail.pid);
   });
   mine.addEventListener("leave", ({ detail }) => {
     if (host === mine) onLeave(detail.id);
@@ -307,9 +309,11 @@ function onHostStatus({ status, message }) {
   renderBar();
 }
 
-function onJoin(id, metadata) {
-  const key = typeof metadata?.key === "string" && /^[A-Za-z0-9]{12}$/.test(metadata.key) ? metadata.key : id;
-  const pid = validPlayerId(metadata?.pid);
+const keyOf = (metadata, id) => (typeof metadata?.key === "string" && /^[A-Za-z0-9]{12}$/.test(metadata.key) ? metadata.key : id);
+
+// `pid` is from the guest's hello, checked by the Host before this is called.
+function onJoin(id, metadata, pid) {
+  const key = keyOf(metadata, id);
   if (banned.has(id, key, pid)) {
     // Removed by the host earlier: told once, then refused again.
     refuse(id);
@@ -720,7 +724,8 @@ async function attempt(next) {
   });
 
   try {
-    await mine.connect(code, { name: myName(), key: seatKey(), pid: getPlayerId() }, {
+    await mine.connect(code, { name: myName(), key: seatKey() }, {
+      hello: { pid: getPlayerId() },
       iceServers,
       timeoutMs: mode === "relay" ? RELAY_TIMEOUT_MS : undefined,
     });
