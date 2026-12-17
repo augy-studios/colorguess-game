@@ -236,7 +236,7 @@ async function startHosting(next, { fixedCode = null, resume = false } = {}) {
   // A reopened match: the same code under an ordinary party's lobby, with the
   // start left to the host's own button.
   if (resume) {
-    resumeNote = `Reopened your online match: players can rejoin with code ${code}.`;
+    resumeNote = `Reopened your game. Players can rejoin with code ${code}.`;
     resumeHost ??= { code, since: Date.now() };
   } else {
     resumeNote = "";
@@ -1096,6 +1096,13 @@ function readBannedPids() {
   }
 }
 
+// So a reload hosts this code again, like a reopened online match.
+function keepPartyForReload() {
+  const base = parseResume(session.get(ONLINE_KEY));
+  if (base?.role === "host" && base.code === code) return;
+  session.set(ONLINE_KEY, packResume({ role: "host", code, size: MAX_GUESTS + 1, players: [], settings: {}, plan }));
+}
+
 function forgetMatch() {
   session.remove(ONLINE_KEY);
 }
@@ -1104,6 +1111,8 @@ function forgetMatch() {
 // search. Nothing here when the player came through a join link.
 function resumeMatch(joinCode) {
   const r = parseResume(session.get(ONLINE_KEY));
+  // A shared replay in the address never resumes a match.
+  if (r && /[?&](watch|r)=/.test(location.search)) return false;
   if (!r || joinCode || (r.role === "host" && !LEVELS[r.plan.difficulty])) {
     forgetMatch();
     return false;
@@ -1450,7 +1459,10 @@ export function initMultiplayer({ joinCode } = {}) {
 
   // Leaving or reloading: tell the guests, so they rejoin instead of freezing.
   window.addEventListener("pagehide", () => {
-    if (role === "host") host?.send({ type: "host-reload" });
+    if (role !== "host" || !host) return;
+    if (host.links.size || sess) keepPartyForReload();
+    else if (!online) forgetMatch();
+    host.send({ type: "host-reload" });
   });
 
   // From a join link, or from last time.

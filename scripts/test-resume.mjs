@@ -32,6 +32,9 @@ check("the plan keeps no seed", host?.plan && !("seed" in host.plan));
 const guest = parseResume(packResume({ ...match, role: "guest", plan: null }, now), now + 1000);
 check("guest match comes back without a plan", guest?.role === "guest" && guest.plan === null);
 
+const party = parseResume(packResume({ role: "host", code: "ABCDEF", size: 8, players: [], settings: {}, plan: { seed: "x", difficulty: "normal", count: 10 } }, now), now + 1000);
+check("party host record comes back without a seed", party?.role === "host" && party.code === "ABCDEF" && party.size === 8 && !("seed" in party.plan));
+
 check("fresh at 14 minutes", parseResume(packResume(match, now), now + RESUME_MAX_MS - 1000) !== null);
 check("too old after 15 minutes", parseResume(packResume(match, now), now + RESUME_MAX_MS + 1) === null);
 check("a host with no settings is refused", parseResume(packResume({ ...match, plan: null }, now), now) === null);
