@@ -232,6 +232,18 @@ class Connection extends EventTarget {
   }
 }
 
+/* ---- seats ---- */
+
+// What a hello does. `held` is the seated links: [{ id, key, pid }]. The
+// same guest coming back (its key or hidden player id) replaces its old
+// link, even at the cap. Anyone else past the cap is turned away.
+export function seatDecision({ maxGuests, held, key, pid }) {
+  const same = held.filter((h) => (key && h.key === key) || (pid && h.pid === pid)).map((h) => h.id);
+  if (same.length) return { action: "replace", drop: same };
+  if (held.length >= maxGuests) return { action: "full", drop: [] };
+  return { action: "seat", drop: [] };
+}
+
 /* ---- host ---- */
 
 export class Host extends Connection {
@@ -244,6 +256,7 @@ export class Host extends Connection {
     // Links that have opened and not yet said hello: link -> timer. Nothing
     // is seated, listed or displaced for one until its hello passes `refuse`.
     this.pending = new Map();
+    this.pids = new Map(); // seated guest peer id -> hidden player id, never relayed
   }
 
   async start(code) {
@@ -292,7 +305,7 @@ export class Host extends Connection {
   // The first hello of a link: refused, or let in.
   admit(link, message) {
     this.clearPending(link);
-    const client = link.metadata?.client;
+    const key = link.metadata?.key;
     const pid = validPlayerId(message.pid);
     const turnAway = (type, extra) => {
       try {
@@ -304,16 +317,12 @@ export class Host extends Connection {
     };
     if (this.refuse?.(link.peer, link.metadata, pid)) return turnAway("kicked");
     if (message.v !== PROTOCOL_VERSION) return turnAway("old", { v: PROTOCOL_VERSION });
-    if (this.maxGuests === 1) {
-      // The newcomer replaces the incumbent.
-      for (const old of [...this.links.values()]) this.drop(old);
-    } else if (client && [...this.links.values()].some((old) => old.metadata?.client === client)) {
-      // The same browser coming back: its old link is dead or dying.
-      for (const old of [...this.links.values()]) if (old.metadata?.client === client) this.drop(old);
-    } else if (this.links.size >= this.maxGuests) {
-      return turnAway("full");
-    }
+    const held = [...this.links.values()].map((l) => ({ id: l.peer, key: l.metadata?.key, pid: this.pids.get(l.peer) }));
+    const seat = seatDecision({ maxGuests: this.maxGuests, held, key, pid });
+    if (seat.action === "full") return turnAway("full");
+    for (const id of seat.drop) this.drop(this.links.get(id));
     this.links.set(link.peer, link);
+    if (pid) this.pids.set(link.peer, pid);
     this.dispatchEvent(new CustomEvent("join", { detail: { id: link.peer, metadata: link.metadata, pid } }));
     this.refreshStatus();
     super.onLinkData(link, message);
@@ -324,6 +333,7 @@ export class Host extends Connection {
     // Links this end dropped, and links that never opened, are not in the map.
     if (this.links.get(link.peer) !== link) return;
     this.links.delete(link.peer);
+    this.pids.delete(link.peer);
     this.dispatchEvent(new CustomEvent("leave", { detail: { id: link.peer } }));
     this.refreshStatus();
   }
@@ -336,6 +346,7 @@ export class Host extends Connection {
   // Removed before closing: close() emits "close" synchronously.
   drop(link) {
     this.links.delete(link.peer);
+    this.pids.delete(link.peer);
     link.close();
   }
 

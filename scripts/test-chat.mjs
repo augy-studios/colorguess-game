@@ -164,9 +164,27 @@ check("cleared with the session", !bans.has("peer1", "KEYKEYKEYKEY"));
   advance(1);
   check("link with no hello dropped at 10 s", silent.closed && !h.links.has("silent"));
 
+
   const stopper = dial(h, "stopper", "STOPKEYSTOP1");
   h.close();
   check("pending links cleared on close", stopper.closed && h.pending.size === 0 && clock.q.length === 0);
+
+  // A full house: its own guest coming back replaces its link, a stranger gets full.
+  const fh = new net.Host({ maxGuests: 2 });
+  await fh.start("FULLHS");
+  const fjoins = [];
+  fh.addEventListener("join", (e) => fjoins.push(e.detail));
+  const pidA = "aaaaaaaa-2222-3333-4444-555555555555", pidC = "cccccccc-2222-3333-4444-555555555555";
+  const a1 = dial(fh, "a1", "AKEYAKEYAKEY"); a1.h.data(hello({ pid: pidA }));
+  const b1 = dial(fh, "b1", "BKEYBKEYBKEY"); b1.h.data(hello({ pid: "bbbbbbbb-2222-3333-4444-555555555555" }));
+  const c1 = dial(fh, "c1", "CKEYCKEYCKEY"); c1.h.data(hello({ pid: pidC }));
+  check("third device told full, seated guests untouched", c1.sent[0]?.type === "full" && c1.closed && fh.links.has("a1") && fh.links.has("b1") && !a1.closed && !b1.closed);
+  const a2 = dial(fh, "a2", "AKEYAKEYAKEY"); a2.h.data(hello({ pid: pidA }));
+  check("same guest at the cap replaces its own link", fh.links.get("a2") === a2 && !fh.links.has("a1") && fh.links.has("b1") && !b1.closed && fh.links.size === 2);
+  const c2 = dial(fh, "c2", "CKEYCKEYCKEY"); c2.h.data(hello());
+  check("no pid, new key: a different player", c2.sent[0]?.type === "full");
+  const seatOf = (held, id) => net.seatDecision({ maxGuests: 1, held, ...id }).action;
+  check("seatDecision single guest", seatOf([{ id: "x", pid: "p1" }], { pid: "p1" }) === "replace" && seatOf([{ id: "x", pid: "p1" }], { pid: "p2" }) === "full" && seatOf([], { pid: "p2" }) === "seat" && seatOf([{ id: "x", pid: "p1" }], {}) === "full");
   globalThis.setTimeout = realSet;
   globalThis.clearTimeout = realClear;
   delete globalThis.window;

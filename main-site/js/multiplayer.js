@@ -17,6 +17,8 @@
 //   { type: "chat", from, name, text } host to every guest, the cleaned line
 //   { type: "chatSlow" }             host to one guest, over the rate limit
 //   { type: "kicked" }               host to one guest, removed from the game
+//   { type: "host-reload" }          host to all, its page is unloading: rejoin
+//   { type: "bye" }                  host to all, it left on purpose
 //
 // Chat is peer to peer only and never stored. The host cleans, rate limits
 // and relays it; names come from its own player list.
@@ -76,6 +78,11 @@ const HOST_SILENCE_MS = 8000;
 // Time, not missed snapshots: at 20 a second a few missed ones is an
 // ordinary wifi stall, and a background host tab only ticks once a second.
 const GUEST_STALE_MS = 2000;
+// No snapshot this long in a game: the host is gone, hang up and rejoin.
+const HOST_DEAD_MS = 6000;
+// A guest that lost the host keeps asking for the same code this long.
+const REJOIN_FOR_MS = 120000;
+const REJOIN_DELAYS = [1500, 3000, 5000];
 const COUNTDOWN_MS = 3000;
 const REVEAL_MS = 2500;
 // Allowed for a pick to travel to the host, on top of the time limit.
@@ -110,6 +117,11 @@ let retriedTaken = false;
 // guest
 let lastState = 0;
 let reconnects = 0;
+let wasConnected = false;
+let rejoinSince = 0;
+let rejoinTimer = null;
+let rejoinBlocked = false; // full, old or removed: do not ask again
+let hostGoneAt = 0;
 let joinedFor = null;
 let wakeLock = null;
 // guest: which attempt is running, and the relay bookkeeping around it.
@@ -371,8 +383,11 @@ function restartWithFreshCode() {
 function stopHosting() {
   clearTimeout(autoTimer);
   clearTimeout(joinRetryTimer);
-  host?.close();
+  // Told first, so guests see "Host left" and not a frozen board.
+  const old = host;
+  old?.send({ type: "bye" });
   host = null;
+  if (old) setTimeout(() => old.close(), 250);
   role = null;
   sess = null;
   players = new Map();
@@ -651,7 +666,7 @@ const session = {
 };
 
 // `forceRelay` skips the direct attempt, for testing from the console.
-export async function join(input, { forceRelay = false, fromSearch = false } = {}) {
+export async function join(input, { forceRelay = false, fromSearch = false, rejoin = false } = {}) {
   const c = normaliseCode(input);
   if (!isValidCode(c)) {
     const field = $("joinInput");
@@ -664,6 +679,7 @@ export async function join(input, { forceRelay = false, fromSearch = false } = {
   }
   $("joinNote").textContent = "";
   if (role !== "guest" || code !== c) reconnects = 0;
+  if (!rejoin) resetRejoin();
   if (!fromSearch && !online?.detail) online = null;
   closeAll();
   role = "guest";
@@ -686,6 +702,57 @@ export async function join(input, { forceRelay = false, fromSearch = false } = {
   // Skip the direct attempt if this code needed the relay last time.
   const relayFirst = forceRelay || session.get(RELAY_KEY) === c;
   await attempt(relayFirst ? "relay" : "direct");
+}
+
+function resetRejoin() {
+  clearTimeout(rejoinTimer);
+  wasConnected = false;
+  rejoinSince = 0;
+  rejoinBlocked = false;
+  hostGoneAt = 0;
+  reconnects = 0;
+}
+
+// Ask for the same code again, backing off, for about two minutes. False
+// when it is time to give up.
+function scheduleRejoin() {
+  if (role !== "guest" || rejoinBlocked) return false;
+  const now = Date.now();
+  rejoinSince ||= now;
+  if (now - rejoinSince > REJOIN_FOR_MS) return false;
+  const c = code;
+  const delay = REJOIN_DELAYS[Math.min(reconnects, REJOIN_DELAYS.length - 1)];
+  reconnects++;
+  clearTimeout(rejoinTimer);
+  rejoinTimer = setTimeout(() => role === "guest" && code === c && join(c, { rejoin: true }), delay);
+  return true;
+}
+
+// The host is gone or silent: hang up the dead link and keep trying.
+function hostGone() {
+  if (role !== "guest" || rejoinBlocked) return;
+  hostGoneAt ||= Date.now();
+  attemptId++;
+  guest?.close();
+  guest = null;
+  if (!scheduleRejoin()) giveUpRejoin();
+  renderBar();
+}
+
+// Out of tries: back to the join screen with the retry button.
+function giveUpRejoin() {
+  clearTimeout(rejoinTimer);
+  leaveGuest();
+  game.endGame();
+  game.showPanel("net");
+  $("netTitle").textContent = "Join a game";
+  $("hostView").classList.add("hidden");
+  $("newCodeBtn").classList.add("hidden");
+  $("netStartBtn").classList.add("hidden");
+  lobbyFromHost = null;
+  renderLobby();
+  setNetStatus("Host disconnected. Could not reconnect.", true);
+  showRetry();
 }
 
 async function attempt(next) {
@@ -774,10 +841,22 @@ function onGuestStatus({ status, message, relay, type }) {
     return;
   }
 
+  // Lost the host mid-game: peer-unavailable just means it has not
+  // registered again yet. Keep asking.
+  if ((status === "error" || status === "unreachable") && (inGame || wasConnected) && !rejoinBlocked) {
+    hostGoneAt ||= Date.now();
+    if (!scheduleRejoin()) giveUpRejoin();
+    renderBar();
+    return;
+  }
+
   if (status === "connecting" && relay && !inGame) {
     setNetStatus("Trying another route.");
   } else if (status === "connected") {
     reconnects = 0;
+    rejoinSince = 0;
+    hostGoneAt = 0;
+    wasConnected = true;
     if (online) online.connected = true;
     if (relay) session.set(RELAY_KEY, code);
     else session.remove(RELAY_KEY);
@@ -797,14 +876,9 @@ function onGuestStatus({ status, message, relay, type }) {
       });
     }
   } else if (status === "dropped") {
-    // Probably coming back: try again quietly a few times.
-    if (reconnects < 3) {
-      reconnects++;
-      setTimeout(() => role === "guest" && guest?.status === "dropped" && join(code), 1500);
-    } else if (!inGame) {
-      setNetStatus("The connection dropped.", true);
-      showRetry();
-    }
+    // Probably coming back: ask again, backing off, for a couple of minutes.
+    hostGoneAt ||= Date.now();
+    if (!scheduleRejoin()) giveUpRejoin();
   } else if (status === "unreachable" || status === "error") {
     const text = status === "unreachable" ? UNREACHABLE : message;
     if (inGame) {
@@ -855,10 +929,17 @@ function onGuestMessage(message) {
       applySnapshot(message);
       return;
     case "full":
-      setNetStatus("That game already has eight players.", true);
+      stopRejoin("This game is full.");
       return;
     case "old":
-      setNetStatus("The host's device is on a different version. Reload both and try again.", true);
+      stopRejoin("The host's device is on a different version. Reload both and try again.");
+      return;
+    case "host-reload":
+      hostGone();
+      return;
+    case "bye":
+      online = null;
+      stopRejoin("Host left the game.", true);
       return;
     case "chat":
       if (Number.isInteger(message.from) && typeof message.name === "string" && typeof message.text === "string") {
@@ -874,6 +955,26 @@ function onGuestMessage(message) {
     default:
       return;
   }
+}
+
+// No more asking: the host said no, or left. Back to the join screen.
+function stopRejoin(text, endBoard = false) {
+  rejoinBlocked = true;
+  clearTimeout(rejoinTimer);
+  clearTimeout(joinRetryTimer);
+  attemptId++;
+  const inGame = game.multi.inGame();
+  leaveGuest();
+  if (inGame || endBoard) game.endGame();
+  game.showPanel("net");
+  $("netTitle").textContent = "Join a game";
+  $("hostView").classList.add("hidden");
+  $("newCodeBtn").classList.add("hidden");
+  $("netStartBtn").classList.add("hidden");
+  lobbyFromHost = null;
+  renderLobby();
+  setNetStatus(text, true);
+  showRetry();
 }
 
 function applySnapshot(s) {
@@ -924,6 +1025,10 @@ function applySnapshot(s) {
 }
 
 function leaveGuest() {
+  clearTimeout(rejoinTimer);
+  wasConnected = false;
+  rejoinSince = 0;
+  hostGoneAt = 0;
   attemptId++;
   clearTimeout(prefetchTimer);
   prefetch = null;
@@ -1171,6 +1276,8 @@ function kickPlayer(n) {
 
 function onKicked() {
   if (role !== "guest") return;
+  rejoinBlocked = true;
+  clearTimeout(rejoinTimer);
   clearTimeout(joinRetryTimer);
   online = null;
   leaveGuest();
@@ -1205,6 +1312,7 @@ function closeAll() {
   search = null;
   clearTimeout(joinRetryTimer);
   clearTimeout(autoTimer);
+  clearTimeout(rejoinTimer);
   // A relay fetch still in flight belongs to the attempt being closed.
   attemptId++;
   clearTimeout(prefetchTimer);
@@ -1246,6 +1354,8 @@ function renderBar(problem) {
       text = "The connection looks stale.";
     } else if (fetchingRelay || (guest?.status === "connecting" && mode === "relay")) {
       text = "Reconnecting. Trying another route.";
+    } else if (hostGoneAt) {
+      text = "Host disconnected. Reconnecting.";
     } else if (guest?.status === "connecting" || guest?.status === "dropped") {
       text = "Reconnecting.";
     } else {
@@ -1323,7 +1433,11 @@ export function initMultiplayer({ joinCode } = {}) {
     tickSearch();
     hostTick();
     syncChat();
-    if (role === "guest") renderBar();
+    if (role === "guest") {
+      // A host that stopped sending snapshots mid-game is gone.
+      if (guest?.status === "connected" && game.multi.isPlaying() && lastState && Date.now() - lastState > HOST_DEAD_MS) hostGone();
+      renderBar();
+    }
   }, TICK_MS);
   setInterval(() => role === "guest" && guest?.send({ type: "ping" }), PING_MS);
 
@@ -1331,7 +1445,12 @@ export function initMultiplayer({ joinCode } = {}) {
     if (document.visibilityState !== "visible") return;
     if (role && (host?.links.size || guest?.status === "connected")) acquireWakeLock();
     // Back from the background with a channel that died meanwhile.
-    if (role === "guest" && guest?.status === "dropped") join(code);
+    if (role === "guest" && guest?.status === "dropped") join(code, { rejoin: true });
+  });
+
+  // Leaving or reloading: tell the guests, so they rejoin instead of freezing.
+  window.addEventListener("pagehide", () => {
+    if (role === "host") host?.send({ type: "host-reload" });
   });
 
   // From a join link, or from last time.
