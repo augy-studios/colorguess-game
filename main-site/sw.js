@@ -36,7 +36,7 @@
 //    ticket is a wrong answer, not a stale one, and cached TURN credentials
 //    (docs/CFTURN-p2p-spec.md) are a spending token that expires.
 
-const VERSION = "colorguessr-v11";
+const VERSION = "colorguessr-v12";
 
 const SHELL = `colorguessr-shell-${VERSION}`;
 
@@ -57,6 +57,7 @@ const PRECACHE = [
 
   "/css/theme.css",
   "/css/style.css",
+  "/css/liquid-glass.css",
 
   "/js/api.js",
   "/js/app.js",
@@ -65,6 +66,8 @@ const PRECACHE = [
   "/js/chat.js",
   "/js/color.js",
   "/js/game.js",
+  "/js/glass.js",
+  "/js/glass-page.js",
   "/js/icons.js",
   "/js/leaderboard.js",
   "/js/matchmaking.js",
